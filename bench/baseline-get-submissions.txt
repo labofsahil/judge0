@@ -1,7 +1,13 @@
-    Req/Sec    27.88     18.91    80.00     76.95%
-     50%   84.16ms
-     75%  656.57ms
-     90%    1.24s 
-     99%    1.83s 
-  Socket errors: connect 0, read 0, write 0, timeout 9
-Requests/sec:     70.50
+Running 15s test @ http://127.0.0.1:2358/submissions
+  4 threads and 64 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   371.74ms  449.36ms   1.55s    77.80%
+    Req/Sec   237.47    182.36   500.00     42.63%
+  Latency Distribution
+     50%   29.06ms
+     75%  727.94ms
+     90%    1.15s 
+     99%    1.35s 
+  6439 requests in 15.02s, 27.07MB read
+Requests/sec:    428.75
+Transfer/sec:      1.80MB

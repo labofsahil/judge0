@@ -1,10 +1,8 @@
 class StatusesController < ApplicationController
-  CACHE_TTL = Integer(ENV.fetch("STATUSES_CACHE_TTL", 60))
+  # Status is an immutable in-memory enum, so pre-serialize its JSON payload once.
+  STATUSES_JSON = StatusBlueprint.render(Status.all).freeze
 
   def index
-    rows = Rails.cache.fetch("judge0/statuses/index", expires_in: CACHE_TTL, race_condition_ttl: 5) do
-      Status.all.map { |s| [s.id, s.name] }
-    end
-    render json: rows.map { |id, name| { id: id, description: name } }
+    render body: STATUSES_JSON, content_type: "application/json"
   end
 end

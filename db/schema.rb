@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema.define(version: 2022_05_28_155848) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_18_193500) do
 
   # These are extensions that must be enabled in order to support this database
   enable_extension "plpgsql"
@@ -65,7 +65,9 @@ ActiveRecord::Schema.define(version: 2022_05_28_155848) do
     t.datetime "updated_at"
     t.string "queue_host"
     t.string "execution_host"
-    t.index ["token"], name: "index_submissions_on_token"
+    t.index ["created_at"], name: "index_submissions_on_created_at", order: :desc
+    t.index ["status_id"], name: "index_submissions_on_status_id"
+    t.index ["token"], name: "index_submissions_on_token", unique: true
   end
 
 end

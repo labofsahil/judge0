@@ -1,48 +1,3 @@
-# == Schema Information
-#
-# Table name: submissions
-#
-#  id                                         :integer          not null, primary key
-#  source_code                                :text
-#  language_id                                :integer
-#  stdin                                      :text
-#  expected_output                            :text
-#  stdout                                     :text
-#  status_id                                  :integer
-#  created_at                                 :datetime
-#  finished_at                                :datetime
-#  time                                       :decimal(, )
-#  memory                                     :integer
-#  stderr                                     :text
-#  token                                      :string
-#  number_of_runs                             :integer
-#  cpu_time_limit                             :decimal(, )
-#  cpu_extra_time                             :decimal(, )
-#  wall_time_limit                            :decimal(, )
-#  memory_limit                               :integer
-#  stack_limit                                :integer
-#  max_processes_and_or_threads               :integer
-#  enable_per_process_and_thread_time_limit   :boolean
-#  enable_per_process_and_thread_memory_limit :boolean
-#  max_file_size                              :integer
-#  compile_output                             :text
-#  exit_code                                  :integer
-#  exit_signal                                :integer
-#  message                                    :text
-#  wall_time                                  :decimal(, )
-#  compiler_options                           :string
-#  command_line_arguments                     :string
-#  redirect_stderr_to_stdout                  :boolean
-#  callback_url                               :string
-#  additional_files                           :binary
-#  enable_network                             :boolean
-#  started_at                                 :datetime
-#  queued_at                                  :datetime
-#  updated_at                                 :datetime
-#  queue_host                                 :string
-#  execution_host                             :string
-#
-
 class Submission < ApplicationRecord
   validates :source_code, presence: true, unless: -> { is_project }
   validates :source_code, absence: true, if: -> { is_project }
@@ -79,94 +34,76 @@ class Submission < ApplicationRecord
   before_create :generate_token
   before_validation :set_defaults
 
-  enumeration :status
-
   default_scope { order(created_at: :desc) }
 
   self.per_page = 20
 
-  def source_code
-    @decoded_source_code ||= Base64Service.decode(self[:source_code])
+  BASE64_COLUMNS = %w[source_code stdin stdout expected_output stderr compile_output].freeze
+  ALLOWED_LANGUAGES_PREFIXES = Config::ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS.map { |s| "#{s} " }.freeze
+  ALLOWED_LANGUAGES_MESSAGE = if ALLOWED_LANGUAGES_PREFIXES.size > 1
+    "#{ALLOWED_LANGUAGES_PREFIXES[0..-2].map(&:strip).join(', ')} and #{ALLOWED_LANGUAGES_PREFIXES[-1].strip}"
+  else
+    ALLOWED_LANGUAGES_PREFIXES.first&.strip
+  end.freeze
+
+  BASE64_COLUMNS.each do |col|
+    decoded_ivar = :"@decoded_#{col}"
+    dirty_ivar = :"@decoded_#{col}_dirty"
+
+    define_method(col) do
+      return instance_variable_get(decoded_ivar) if instance_variable_defined?(decoded_ivar) && !instance_variable_get(dirty_ivar)
+
+      instance_variable_set(dirty_ivar, false)
+      instance_variable_set(decoded_ivar, Base64Service.decode(self[col]))
+    end
+
+    define_method("#{col}=") do |value|
+      instance_variable_set(dirty_ivar, true)
+      instance_variable_set(decoded_ivar, nil)
+      super(value)
+      self[col] = Base64Service.encode(self[col])
+    end
   end
 
-  def source_code=(value)
-    super(value)
-    self[:source_code] = Base64Service.encode(self[:source_code])
+  def reload(*)
+    BASE64_COLUMNS.each do |col|
+      remove_instance_variable(:"@decoded_#{col}") if instance_variable_defined?(:"@decoded_#{col}")
+      remove_instance_variable(:"@decoded_#{col}_dirty") if instance_variable_defined?(:"@decoded_#{col}_dirty")
+    end
+    remove_instance_variable(:@cached_language) if instance_variable_defined?(:@cached_language)
+    remove_instance_variable(:@cached_language_id) if instance_variable_defined?(:@cached_language_id)
+    super
   end
-
-
-  def stdin
-    @decoded_stdin ||= Base64Service.decode(self[:stdin])
-  end
-
-  def stdin=(value)
-    super(value)
-    self[:stdin] = Base64Service.encode(self[:stdin])
-  end
-
-
-  def stdout
-    @decoded_stdout ||= Base64Service.decode(self[:stdout])
-  end
-
-  def stdout=(value)
-    super(value)
-    self[:stdout] = Base64Service.encode(self[:stdout])
-  end
-
-
-  def expected_output
-    @decoded_expected_output ||= Base64Service.decode(self[:expected_output])
-  end
-
-  def expected_output=(value)
-    super(value)
-    self[:expected_output] = Base64Service.encode(self[:expected_output])
-  end
-
-
-  def stderr
-    @decoded_stderr ||= Base64Service.decode(self[:stderr])
-  end
-
-  def stderr=(value)
-    super(value)
-    self[:stderr] = Base64Service.encode(self[:stderr])
-  end
-
-
-  def compile_output
-    @decoded_compile_output ||= Base64Service.decode(self[:compile_output])
-  end
-
-  def compile_output=(value)
-    super(value)
-    self[:compile_output] = Base64Service.encode(self[:compile_output])
-  end
-
 
   def language
-    @language ||= Language.unscoped.find_by(id: language_id)
-  end
+    return @cached_language if defined?(@cached_language) && @cached_language_id == language_id
 
+    @cached_language_id = language_id
+    @cached_language = Language.cached_find(language_id)
+  end
 
   def status
     Status.find_by(id: status_id)
   end
 
   def status=(status)
-    self.status_id = status.id
+    self.status_id = status&.id
   end
 
-
   def is_project
-    language.try(:is_project) || false
+    language&.is_project || false
+  end
+
+  def mark_queued_attributes!
+    self.status_id = Status.queue.id
+    self.queued_at = Time.current
+    self.queue_host = ENV["HOSTNAME"]
   end
 
   private
 
   def language_existence
-    if not language
+    if !language
       errors.add(:language_id, "language with id #{language_id} doesn't exist")
     elsif language.is_archived
       errors.add(:language_id, "language with id #{language_id} is archived and cannot be used anymore")
@@ -186,10 +123,8 @@ class Submission < ApplicationRecord
       return
     end
 
-    @@allowed_languages ||= Config::ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS.collect{ |s| s + " " }
-    if language && @@allowed_languages.present? && !language.name.starts_with?(*@@allowed_languages)
-      @@allowed_languages_message ||= @@allowed_languages.size > 1 ? @@allowed_languages[0..-2].collect{ |s| s.strip }.join(", ") + " and " + @@allowed_languages[-1].strip : @@allowed_languages[0].strip
-      errors.add(:compiler_options, "setting compiler options is only allowed for #{@@allowed_languages_message}")
+    if language && ALLOWED_LANGUAGES_PREFIXES.present? && !language.name.start_with?(*ALLOWED_LANGUAGES_PREFIXES)
+      errors.add(:compiler_options, "setting compiler options is only allowed for #{ALLOWED_LANGUAGES_MESSAGE}")
     end
   end
 
@@ -226,13 +161,11 @@ class Submission < ApplicationRecord
   end
 
   def generate_token
-    begin
-      self.token = SecureRandom.uuid
-    end while self.class.exists?(token: token)
+    self.token ||= SecureRandom.uuid
   end
 
   def set_defaults
-    self.status ||= Status.queue
+    self.status_id ||= Status.queue.id
     self.number_of_runs ||= Config::NUMBER_OF_RUNS
     self.cpu_time_limit ||= Config::CPU_TIME_LIMIT
     self.cpu_extra_time ||= Config::CPU_EXTRA_TIME

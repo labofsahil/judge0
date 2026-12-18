@@ -1,39 +1,35 @@
 module IsolateRunner
-  MAX_WAIT_TIME_S = 600
+  MAX_WAIT_TIME_S = 600.0
+  BACKOFF_SCHEDULE_S = [0.05, 0.05, 0.1, 0.1, 0.2, 0.2, 0.4, 0.5, 0.75, 1.0].freeze
+  WAITING_STATUSES = [Status.queue.id, Status.process.id, nil].freeze
 
-  INITIAL_WAIT_TIME_S = 2
-  NEXT_WAIT_TIME_S = 1
-  WAIT_TIME_FACTOR_S = 0.5
-
-  WAITING_STATUSES = [Status.queue.id, Status.process.id, nil]
-
-  def self.perform_now(submission)
-    IsolateRunner.perform_later(submission)
+  def self.perform_now(submission, enqueue: true)
+    perform_later(submission) if enqueue
 
     submission_id = submission.id
+    total_wait_time = 0.0
+    i = 0
 
-    total_wait_time = 0
-    (0..).each do |i|
-      break if total_wait_time >= MAX_WAIT_TIME_S
-
-      if i == 0 then
-        wait_time = INITIAL_WAIT_TIME_S
-      elsif i == 1 then
-        wait_time = NEXT_WAIT_TIME_S
-      else
-        wait_time = WAIT_TIME_FACTOR_S * i
-      end
-
+    while total_wait_time < MAX_WAIT_TIME_S
+      wait_time = BACKOFF_SCHEDULE_S[i] || BACKOFF_SCHEDULE_S.last
       sleep(wait_time)
-
       total_wait_time += wait_time
+      i += 1
 
-      break if !WAITING_STATUSES.include?(Submission.where(id: submission_id).pluck(:status_id).first)
+      status_id = Submission.uncached do
+        Submission.unscoped.where(id: submission_id).pick(:status_id)
+      end
+      break unless WAITING_STATUSES.include?(status_id)
     end
   end
 
   def self.perform_later(submission)
-    submission.update(status: Status.queue, queued_at: DateTime.now, queue_host: ENV["HOSTNAME"])
+    now = Time.current
+    hostname = ENV["HOSTNAME"]
+    submission.update_columns(status_id: Status.queue.id, queued_at: now, queue_host: hostname)
+    submission.status_id = Status.queue.id
+    submission.queued_at = now
+    submission.queue_host = hostname
     IsolateJob.perform_later(submission.id)
   end
 end

@@ -1,5 +1,13 @@
-     50%   69.69ms
-     75%  622.91ms
-     90%    1.10s 
-     99%    1.62s 
-Requests/sec:     84.18
+Running 15s test @ http://127.0.0.1:2358/languages
+  4 threads and 64 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   103.34ms  122.92ms 406.01ms   77.08%
+    Req/Sec   500.96    492.90     1.42k    71.22%
+  Latency Distribution
+     50%    5.59ms
+     75%  198.58ms
+     90%  315.34ms
+     99%  362.73ms
+  23962 requests in 15.01s, 50.91MB read
+Requests/sec:   1596.26
+Transfer/sec:      3.39MB

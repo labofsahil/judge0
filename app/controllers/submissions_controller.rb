@@ -8,57 +8,74 @@ class SubmissionsController < ApplicationController
   before_action :set_base64_encoded
 
   def index
-    page = params[:page].try(:to_i) || 1
-    per_page = params[:per_page].try(:to_i) || Submission.per_page
+    page = params[:page].nil? ? 1 : params[:page].to_i
+    per_page = params[:per_page].nil? ? Submission.per_page : params[:per_page].to_i
 
     if page <= 0
       render json: { error: "invalid page: #{page}" }, status: :bad_request
       return
-    elsif per_page < 0
+    elsif per_page <= 0
       render json: { error: "invalid per_page: #{per_page}" }, status: :bad_request
       return
+    elsif per_page > Config::MAX_PER_PAGE
+      per_page = Config::MAX_PER_PAGE
     end
 
-    submissions = Submission.paginate(page: page, per_page: per_page)
-    serializable_submissions = ActiveModelSerializers::SerializableResource.new(
-      submissions, { each_serializer: SubmissionSerializer, base64_encoded: @base64_encoded, fields: @requested_fields }
+    columns = SubmissionBlueprint.db_columns_for(@requested_fields)
+    submissions = Submission.select(columns).paginate(page: page, per_page: per_page)
+    serialized_submissions = SubmissionBlueprint.render_collection(
+      submissions, fields: @requested_fields, base64_encoded: @base64_encoded
     )
 
-    render json: {
-      submissions: serializable_submissions.as_json,
+    render body: Oj.dump({
+      submissions: serialized_submissions,
       meta: pagination_dict(submissions)
-    }
-  rescue Encoding::UndefinedConversionError => e
+    }), content_type: "application/json"
+  rescue Encoding::UndefinedConversionError
     render json: {
       error: "some attributes for one or more submissions cannot be converted to UTF-8, use base64_encoded=true query parameter"
     }, status: :bad_request
   end
 
   def destroy
-    if !Config::ENABLE_SUBMISSION_DELETE
+    unless Config::ENABLE_SUBMISSION_DELETE
       render json: { error: "delete not allowed" }, status: :bad_request
       return
     end
 
     submission = Submission.find_by!(token: params[:token])
-    if submission.status == Status.queue || submission.status == Status.process
+    if submission.status_id == Status.queue.id || submission.status_id == Status.process.id
+      status = submission.status
       render json: {
-        error: "submission cannot be deleted because its status is #{submission.status.id} (#{submission.status.name})"
+        error: "submission cannot be deleted because its status is #{status.id} (#{status.name})"
       }, status: :bad_request
       return
     end
 
     submission.delete
+    Rails.cache.delete(cache_key_for(submission.token))
 
-    # Forcing base64_encoded=true because it guarantees user will get requested data after delete.
-    render json: submission, base64_encoded: true, fields: @requested_fields
+    # Forcing base64_encoded=true guarantees caller receives requested data after delete.
+    render body: SubmissionBlueprint.render(submission, fields: @requested_fields, base64_encoded: true),
+           content_type: "application/json"
   end
 
   def show
     token = params[:token]
-    render json: Rails.cache.fetch("#{token}", expires_in: Config::SUBMISSION_CACHE_DURATION, race_condition_ttl: 0.1*Config::SUBMISSION_CACHE_DURATION) {
-      Submission.find_by!(token: token)
-    }, base64_encoded: @base64_encoded, fields: @requested_fields
+    raw_attrs = if Config::SUBMISSION_CACHE_DURATION > 0
+                  Rails.cache.fetch(
+                    cache_key_for(token),
+                    expires_in: Config::SUBMISSION_CACHE_DURATION,
+                    race_condition_ttl: 0.1 * Config::SUBMISSION_CACHE_DURATION
+                  ) do
+                    SubmissionBlueprint.raw_attributes_for_cache(Submission.find_by!(token: token))
+                  end
+                else
+                  SubmissionBlueprint.raw_attributes_for_cache(Submission.find_by!(token: token))
+                end
+
+    render body: SubmissionBlueprint.render(raw_attrs, fields: @requested_fields, base64_encoded: @base64_encoded),
+           content_type: "application/json"
   rescue Encoding::UndefinedConversionError
     render_conversion_error(:bad_request)
   end
@@ -71,29 +88,25 @@ class SubmissionsController < ApplicationController
         error: "number of submissions in a batch should be less than or equal to #{Config::MAX_SUBMISSION_BATCH_SIZE}"
       }, status: :bad_request
       return
-    elsif tokens.length == 0
+    elsif tokens.empty?
       render json: {
         error: "there should be at least one submission in a batch"
       }, status: :bad_request
       return
     end
 
-    existing_submissions = Hash[Submission.where(token: tokens).collect{ |s| [s.token, s] }]
+    columns = (SubmissionBlueprint.db_columns_for(@requested_fields) | [:token])
+    existing_submissions = Submission.where(token: tokens).select(columns).index_by(&:token)
 
-    submissions = []
-    tokens.each do |token|
-      if existing_submissions.has_key?(token)
-        serialized_submission  = ActiveModelSerializers::SerializableResource.new(
-          existing_submissions[token], { serializer: SubmissionSerializer, base64_encoded: @base64_encoded, fields: @requested_fields }
-        )
-        submissions << serialized_submission.as_json
-      else
-        submissions << nil
-      end
+    submissions = tokens.map do |token|
+      record = existing_submissions[token]
+      next nil unless record
+
+      SubmissionBlueprint.as_hash(record, fields: @requested_fields, base64_encoded: @base64_encoded)
     end
 
-    render json: { submissions: submissions }
-  rescue Encoding::UndefinedConversionError => e
+    render body: Oj.dump({ submissions: submissions }), content_type: "application/json"
+  rescue Encoding::UndefinedConversionError
     render json: {
       error: "some attributes for one or more submissions cannot be converted to UTF-8, use base64_encoded=true query parameter"
     }, status: :bad_request
@@ -101,19 +114,22 @@ class SubmissionsController < ApplicationController
 
   def create
     submission = Submission.new(submission_params(params))
+    submission.mark_queued_attributes!
 
-    if submission.save
+    if save_with_token_retry(submission)
+      IsolateJob.perform_later(submission.id)
       if @wait
         begin
-          IsolateRunner.perform_now(submission)
+          IsolateRunner.perform_now(submission, enqueue: false)
           submission.reload
-          render json: submission, status: :created, base64_encoded: @base64_encoded, fields: @requested_fields
-        rescue Encoding::UndefinedConversionError => e
+          render body: SubmissionBlueprint.render(submission, fields: @requested_fields, base64_encoded: @base64_encoded),
+                 status: :created,
+                 content_type: "application/json"
+        rescue Encoding::UndefinedConversionError
           render_conversion_error(:created, submission.token)
         end
       else
-        IsolateRunner.perform_later(submission)
-        render json: submission, status: :created, fields: [:token]
+        render body: Oj.dump({ token: submission.token }), status: :created, content_type: "application/json"
       end
     else
       render json: submission.errors, status: :unprocessable_entity
@@ -122,7 +138,8 @@ class SubmissionsController < ApplicationController
 
   # Batch Create does not support sync (wait=true) mode.
   def batch_create
-    number_of_submissions = params[:submissions].try(:size).to_i
+    raw_submissions = params[:submissions]
+    number_of_submissions = raw_submissions.is_a?(Array) ? raw_submissions.size : 0
 
     if number_of_submissions > Config::MAX_SUBMISSION_BATCH_SIZE
       render json: {
@@ -136,14 +153,15 @@ class SubmissionsController < ApplicationController
       return
     end
 
-    submissions = params[:submissions].each.collect{ |p| Submission.new(submission_params(p)) }
-
     response = []
+    jobs_to_enqueue = []
     has_valid_submission = false
 
-    submissions.each do |submission|
-      if submission.save
-        IsolateRunner.perform_later(submission)
+    raw_submissions.each do |p|
+      submission = Submission.new(submission_params(p))
+      submission.mark_queued_attributes!
+      if save_with_token_retry(submission)
+        jobs_to_enqueue << IsolateJob.new(submission.id)
         response << { token: submission.token }
         has_valid_submission = true
       else
@@ -151,13 +169,34 @@ class SubmissionsController < ApplicationController
       end
     end
 
-    render json: response, status: has_valid_submission ? :created : :unprocessable_entity
+    ActiveJob.perform_all_later(jobs_to_enqueue) unless jobs_to_enqueue.empty?
+
+    render body: Oj.dump(response),
+           status: has_valid_submission ? :created : :unprocessable_entity,
+           content_type: "application/json"
   end
 
   private
 
-  def submission_params(params)
-    submission_params = params.permit(
+  def cache_key_for(token)
+    "submission/#{token}"
+  end
+
+  def save_with_token_retry(submission)
+    retried = false
+    begin
+      submission.save
+    rescue ActiveRecord::RecordNotUnique
+      raise if retried
+
+      retried = true
+      submission.token = SecureRandom.uuid
+      retry
+    end
+  end
+
+  def submission_params(p)
+    permitted = p.permit(
       :source_code,
       :language_id,
       :compiler_options,
@@ -180,15 +219,15 @@ class SubmissionsController < ApplicationController
       :enable_network
     )
 
-    submission_params[:additional_files] = Base64Service.decode(submission_params[:additional_files])
+    permitted[:additional_files] = Base64Service.decode(permitted[:additional_files]) if permitted.key?(:additional_files)
 
     if @base64_encoded
-      submission_params[:source_code] = Base64Service.decode(submission_params[:source_code])
-      submission_params[:stdin] = Base64Service.decode(submission_params[:stdin])
-      submission_params[:expected_output] = Base64Service.decode(submission_params[:expected_output])
+      permitted[:source_code] = Base64Service.decode(permitted[:source_code]) if permitted.key?(:source_code)
+      permitted[:stdin] = Base64Service.decode(permitted[:stdin]) if permitted.key?(:stdin)
+      permitted[:expected_output] = Base64Service.decode(permitted[:expected_output]) if permitted.key?(:expected_output)
     end
 
-    submission_params
+    permitted
   end
 
   def check_wait
@@ -205,29 +244,32 @@ class SubmissionsController < ApplicationController
   end
 
   def check_queue_size
-    number_of_submissions = params[:submissions].try(:size).presence || 1
-    if Sidekiq::Queue.new(IsolateJob.queue_name).size + number_of_submissions > Config::MAX_QUEUE_SIZE
+    batch_size = params[:submissions].is_a?(Array) ? params[:submissions].size : 1
+    if Sidekiq::Queue.new(IsolateJob.queue_name).size + batch_size > Config::MAX_QUEUE_SIZE
       render json: { error: "queue is full" }, status: :service_unavailable
     end
   end
 
   def check_requested_fields
     fields_service = Fields::Submission.new(params[:fields])
-    render json: { error: "invalid fields: [#{fields_service.invalid_fields.join(", ")}]" }, status: :bad_request if fields_service.has_invalid_fields?
+    if fields_service.has_invalid_fields?
+      render json: { error: "invalid fields: [#{fields_service.invalid_fields.join(", ")}]" }, status: :bad_request
+      return
+    end
     @requested_fields = fields_service.requested_fields
   end
 
   def set_base64_encoded
-    if Config::DISABLE_IMPLICIT_BASE64_ENCODING
-      @base64_encoded = params[:base64_encoded] == "true"
-    else
-      @base64_encoded = params[:base64_encoded] != "false"
-    end
+    @base64_encoded = if Config::DISABLE_IMPLICIT_BASE64_ENCODING
+                        params[:base64_encoded] == "true"
+                      else
+                        params[:base64_encoded] != "false"
+                      end
   end
 
   def render_conversion_error(status, token = nil)
     response_json = {
-      error: "some attributes for this submission cannot be converted to UTF-8, use base64_encoded=true query parameter",
+      error: "some attributes for this submission cannot be converted to UTF-8, use base64_encoded=true query parameter"
     }
     response_json[:token] = token if token
 

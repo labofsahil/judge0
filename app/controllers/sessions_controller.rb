@@ -14,38 +14,49 @@ class SessionsController < ActionController::API
   private
 
   def verify_ip_address
-    @@disallowed_ip_addresses ||= ENV['DISALLOW_IP'].to_s.split - ENV['ALLOW_IP'].to_s.split
-    @@allowed_ip_addresses ||= ENV['ALLOW_IP'].to_s.split - ENV['DISALLOW_IP'].to_s.split
-    head :forbidden if @@disallowed_ip_addresses.include?(request.remote_ip)
-    head :forbidden if @@allowed_ip_addresses.present? && !@@allowed_ip_addresses.include?(request.remote_ip)
+    disallowed = self.class.disallowed_ip_addresses
+    allowed = self.class.allowed_ip_addresses
+    remote_ip = request.remote_ip
+
+    head :forbidden if disallowed.include?(remote_ip)
+    head :forbidden if allowed.present? && !allowed.include?(remote_ip)
   end
 
   def authenticate_request
-    head :unauthorized if safe_compare(Rails.application.secrets.authn_token, Rails.application.secrets.authn_header)
+    head :unauthorized if unauthorized_token?(ENV["AUTHN_TOKEN"], ENV["AUTHN_HEADER"])
   end
 
   def authorize_request
-    head :forbidden unless Rails.application.secrets.authz_token.present?
-    head :forbidden if safe_compare(Rails.application.secrets.authz_token, Rails.application.secrets.authz_header)
+    authz_token = ENV["AUTHZ_TOKEN"].to_s.strip
+    head :forbidden unless authz_token.present?
+    head :forbidden if unauthorized_token?(authz_token, ENV["AUTHZ_HEADER"])
   end
 
   def check_maintenance
-    @@maintenance_message ||= ENV['MAINTENANCE_MESSAGE']
     if Config::MAINTENANCE_MODE
       render json: {
-        error: @@maintenance_message
+        error: ENV["MAINTENANCE_MESSAGE"]
       }, status: :service_unavailable
     end
   end
 
-  def safe_compare(token, header)
-    token = token.to_s
+  def unauthorized_token?(token, header)
+    token = token.to_s.strip
+    return false if token.empty?
+
     header = header.to_s
-    return false unless token.present?
     provided_token = (request.headers[header] || params[header]).to_s
     token.split.each do |value|
       return false if ActiveSupport::SecurityUtils.secure_compare(value, provided_token)
     end
     true
+  end
+
+  def self.disallowed_ip_addresses
+    @disallowed_ip_addresses ||= (ENV["DISALLOW_IP"].to_s.split - ENV["ALLOW_IP"].to_s.split).to_set.freeze
+  end
+
+  def self.allowed_ip_addresses
+    @allowed_ip_addresses ||= (ENV["ALLOW_IP"].to_s.split - ENV["DISALLOW_IP"].to_s.split).to_set.freeze
   end
 end

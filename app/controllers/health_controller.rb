@@ -1,15 +1,21 @@
 class HealthController < ApplicationController
   def workers
-    json = []
     process_set = Sidekiq::ProcessSet.new
-    Sidekiq::Queue.all.each do |queue|
+    queues = Sidekiq::Queue.all
+
+    json = queues.map do |queue|
       subscribed = process_set.select { |p| p.queues.include?(queue.name) }
-      json << {
+      # Sidekiq's p["busy"] is an integer count of busy threads, not a boolean.
+      busy_threads = subscribed.sum { |p| p["busy"].to_i }
+      total_threads = subscribed.sum { |p| p["concurrency"].to_i }
+      idle_threads = [total_threads - busy_threads, 0].max
+
+      {
         queue: queue.name,
         size: queue.size,
-        available: subscribed.count { |p| !p["busy"] },
-        idle: subscribed.count { |p| !p["busy"] },
-        working: subscribed.count { |p| p["busy"] },
+        available: idle_threads,
+        idle: idle_threads,
+        working: busy_threads,
         paused: subscribed.count(&:stopping?)
       }
     end

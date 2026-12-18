@@ -7,19 +7,37 @@ module Fields
     def initialize(fields)
       @invalid_fields = []
 
-      fields = fields.to_s.split(",").collect(&:to_sym)
+      if fields.nil? || fields.empty?
+        @requested_fields = default_fields
+        return
+      end
 
-      fields.each do |field|
-        if field != UNIVERSAL_FIELD && !available_fields.include?(field)
+      if fields == "*"
+        @requested_fields = available_fields
+        return
+      end
+
+      parsed = fields.to_s.split(",").map!(&:to_sym)
+      has_wildcard = false
+      valid = []
+
+      parsed.each do |field|
+        if field == UNIVERSAL_FIELD
+          has_wildcard = true
+        elsif available_field_set.include?(field)
+          valid << field
+        else
           @invalid_fields << field
         end
       end
 
-      if fields.include?(UNIVERSAL_FIELD)
-        @requested_fields = available_fields
-      else
-        @requested_fields = (fields - @invalid_fields).presence || default_fields
-      end
+      @requested_fields = if has_wildcard
+                            available_fields
+                          elsif valid.empty?
+                            default_fields
+                          else
+                            valid
+                          end
     end
 
     def has_invalid_fields?
@@ -27,15 +45,15 @@ module Fields
     end
 
     def available_fields
-      serializer._attributes
+      SubmissionBlueprint.available_fields
+    end
+
+    def available_field_set
+      SubmissionBlueprint.available_field_set
     end
 
     def default_fields
-      serializer.default_fields
-    end
-
-    def serializer
-      SubmissionSerializer
+      SubmissionBlueprint.default_fields
     end
   end
 end

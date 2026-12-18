@@ -5,7 +5,7 @@ module Config
   MAINTENANCE_MODE = ENV["MAINTENANCE_MODE"] == "true"
   ENABLE_WAIT_RESULT = ENV["ENABLE_WAIT_RESULT"] != "false"
   ENABLE_COMPILER_OPTIONS = ENV["ENABLE_COMPILER_OPTIONS"] != "false"
-  ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS = ENV["ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS"].to_s.strip.split
+  ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS = ENV["ALLOWED_LANGUAGES_FOR_COMPILER_OPTIONS"].to_s.strip.split.freeze
   ENABLE_COMMAND_LINE_ARGUMENTS = ENV["ENABLE_COMMAND_LINE_ARGUMENTS"] != "false"
   ENABLE_SUBMISSION_DELETE = ENV["ENABLE_SUBMISSION_DELETE"] == "true"
   ENABLE_CALLBACKS = ENV["ENABLE_CALLBACKS"] != "false"
@@ -13,6 +13,7 @@ module Config
   CALLBACKS_TIMEOUT = (ENV["CALLBACKS_TIMEOUT"].presence || 5).to_f
   ENABLE_ADDITIONAL_FILES = ENV["ENABLE_ADDITIONAL_FILES"] != "false"
   MAX_QUEUE_SIZE = (ENV["MAX_QUEUE_SIZE"].presence || 100).to_i
+  MAX_PER_PAGE = (ENV["MAX_PER_PAGE"].presence || 100).to_i
   CPU_TIME_LIMIT = (ENV["CPU_TIME_LIMIT"].presence || 5).to_f
   MAX_CPU_TIME_LIMIT = (ENV["MAX_CPU_TIME_LIMIT"].presence || 15).to_f
   CPU_EXTRA_TIME = (ENV["CPU_EXTRA_TIME"].presence || 1).to_f
@@ -44,7 +45,7 @@ module Config
   DISABLE_IMPLICIT_BASE64_ENCODING = ENV["DISABLE_IMPLICIT_BASE64_ENCODING"] == "true"
 
   def self.config_info
-    @@default_confg ||= {
+    @default_config ||= {
       "maintenance_mode": MAINTENANCE_MODE,
       "enable_wait_result": ENABLE_WAIT_RESULT,
       "enable_compiler_options": ENABLE_COMPILER_OPTIONS,
@@ -56,6 +57,7 @@ module Config
       "callbacks_timeout": CALLBACKS_TIMEOUT,
       "enable_additional_files": ENABLE_ADDITIONAL_FILES,
       "max_queue_size": MAX_QUEUE_SIZE,
+      "max_per_page": MAX_PER_PAGE,
       "cpu_time_limit": CPU_TIME_LIMIT,
       "max_cpu_time_limit": MAX_CPU_TIME_LIMIT,
       "cpu_extra_time": CPU_EXTRA_TIME,
@@ -85,6 +87,6 @@ module Config
       "allow_enable_network": ALLOW_ENABLE_NETWORK,
       "enable_network": ENABLE_NETWORK,
       "disable_implicit_base64_encoding": DISABLE_IMPLICIT_BASE64_ENCODING
-    }
+    }.freeze
   end
 end

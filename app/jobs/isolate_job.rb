@@ -1,7 +1,12 @@
+require "shellwords"
+
 class IsolateJob < ApplicationJob
+  QUEUE_NAME = (ENV["JUDGE0_VERSION"] || "default").downcase.freeze
+
+  retry_on ActiveRecord::ConnectionTimeoutError, wait: 0.1.seconds, attempts: 20
   retry_on RuntimeError, wait: 0.1.seconds, attempts: 100
 
-  queue_as (ENV["JUDGE0_VERSION"] || "default").downcase
+  queue_as QUEUE_NAME
 
   STDIN_FILE_NAME = "stdin.txt"
   STDOUT_FILE_NAME = "stdout.txt"
@@ -16,7 +21,17 @@ class IsolateJob < ApplicationJob
 
   def perform(submission_id)
     @submission = Submission.find(submission_id)
-    submission.update(status: Status.process, started_at: DateTime.now, execution_host: ENV["HOSTNAME"])
+    started_at = Time.current
+    execution_host = ENV["HOSTNAME"]
+    submission.update_columns(
+      status_id: Status.process.id,
+      started_at: started_at,
+      execution_host: execution_host,
+      updated_at: started_at
+    )
+    submission.status_id = Status.process.id
+    submission.started_at = started_at
+    submission.execution_host = execution_host
 
     time = []
     memory = []
@@ -30,21 +45,30 @@ class IsolateJob < ApplicationJob
       run
       verify
 
-      time << submission.time
-      memory << submission.memory
+      time << submission.time.to_f
+      memory << submission.memory.to_f
 
       cleanup
-      break if submission.status != Status.ac
+      break if submission.status_id != Status.ac.id
     end
 
-    submission.time = time.inject(&:+).to_f / time.size
-    submission.memory = memory.inject(&:+).to_f / memory.size
-    submission.save
+    submission.time = time.sum / time.size
+    submission.memory = memory.sum / memory.size
+    persist_execution_result
+  rescue StandardError => e
+    raise unless submission
 
-  rescue Exception => e
-    raise e.message unless submission
-    submission.update(message: e.message, status: Status.boxerr, finished_at: DateTime.now)
-    cleanup(raise_exception = false)
+    finished_at = Time.current
+    submission.update_columns(
+      message: e.message,
+      status_id: Status.boxerr.id,
+      finished_at: finished_at,
+      updated_at: finished_at
+    )
+    submission.message = e.message
+    submission.status_id = Status.boxerr.id
+    submission.finished_at = finished_at
+    cleanup(false)
   ensure
     call_callback
   end
@@ -52,60 +76,56 @@ class IsolateJob < ApplicationJob
   private
 
   def initialize_workdir
-    @box_id = submission.id%2147483647
+    @box_id = submission.id % 2_147_483_647
     @cgroups = (!submission.enable_per_process_and_thread_time_limit || !submission.enable_per_process_and_thread_memory_limit) ? "--cg" : ""
     @workdir = `isolate #{cgroups} -b #{box_id} --init`.chomp
-    @boxdir = workdir + "/box"
-    @tmpdir = workdir + "/tmp"
-    @source_file = boxdir + "/" + submission.language.source_file.to_s
-    @stdin_file = workdir + "/" + STDIN_FILE_NAME
-    @stdout_file = workdir + "/" + STDOUT_FILE_NAME
-    @stderr_file = workdir + "/" + STDERR_FILE_NAME
-    @metadata_file = workdir + "/" + METADATA_FILE_NAME
-    @additional_files_archive_file = boxdir + "/" + ADDITIONAL_FILES_ARCHIVE_FILE_NAME
+    raise "Failed to initialize isolate sandbox #{box_id}" if @workdir.empty?
+    @boxdir = "#{workdir}/box"
+    @tmpdir = "#{workdir}/tmp"
+    @source_file = "#{boxdir}/#{submission.language.source_file}"
+    @stdin_file = "#{workdir}/#{STDIN_FILE_NAME}"
+    @stdout_file = "#{workdir}/#{STDOUT_FILE_NAME}"
+    @stderr_file = "#{workdir}/#{STDERR_FILE_NAME}"
+    @metadata_file = "#{workdir}/#{METADATA_FILE_NAME}"
+    @additional_files_archive_file = "#{boxdir}/#{ADDITIONAL_FILES_ARCHIVE_FILE_NAME}"
 
-    [stdin_file, stdout_file, stderr_file, metadata_file].each do |f|
-      initialize_file(f)
-    end
+    initialize_files([stdin_file, stdout_file, stderr_file, metadata_file])
 
-    File.open(source_file, "wb") { |f| f.write(submission.source_code) } unless submission.is_project
-    File.open(stdin_file, "wb") { |f| f.write(submission.stdin) }
+    File.binwrite(source_file, submission.source_code.to_s) unless submission.is_project
+    File.binwrite(stdin_file, submission.stdin.to_s)
 
     extract_archive
   end
 
-  def initialize_file(file)
-    `sudo touch #{file} && sudo chown $(whoami): #{file}`
+  def initialize_files(files)
+    escaped = files.map { |f| Shellwords.escape(f) }.join(" ")
+    `sudo touch #{escaped} && sudo chown $(whoami): #{escaped}`
   end
 
   def extract_archive
     return unless submission.additional_files?
 
-    File.open(additional_files_archive_file, "wb") { |f| f.write(submission.additional_files) }
+    File.binwrite(additional_files_archive_file, submission.additional_files)
 
-    command = "isolate #{cgroups} \
-    -s \
-    -b #{box_id} \
-    --stderr-to-stdout \
-    -t 2 \
-    -x 1 \
-    -w 4 \
-    -k #{Config::MAX_STACK_LIMIT} \
-    -p#{Config::MAX_MAX_PROCESSES_AND_OR_THREADS} \
-    #{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? "--no-cg-timing" : "") : "--cg-timing"} \
-    #{submission.enable_per_process_and_thread_memory_limit ? "-m " : "--cg-mem="}#{Config::MAX_MEMORY_LIMIT} \
-    -f #{Config::MAX_EXTRACT_SIZE} \
-    --run \
-    -- /usr/bin/unzip -n -qq #{ADDITIONAL_FILES_ARCHIVE_FILE_NAME} \
-    "
+    command = "isolate #{cgroups} " \
+              "-s " \
+              "-b #{box_id} " \
+              "--stderr-to-stdout " \
+              "-t 2 " \
+              "-x 1 " \
+              "-w 4 " \
+              "-k #{Config::MAX_STACK_LIMIT} " \
+              "-p#{Config::MAX_MAX_PROCESSES_AND_OR_THREADS} " \
+              "#{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? '--no-cg-timing' : '') : '--cg-timing'} " \
+              "#{submission.enable_per_process_and_thread_memory_limit ? '-m ' : '--cg-mem='}#{Config::MAX_MEMORY_LIMIT} " \
+              "-f #{Config::MAX_EXTRACT_SIZE} " \
+              "--run " \
+              "-- /usr/bin/unzip -n -qq #{ADDITIONAL_FILES_ARCHIVE_FILE_NAME}"
 
-    puts "[#{DateTime.now}] Extracting archive for submission #{submission.token} (#{submission.id}):"
-    puts command.gsub(/\s+/, " ")
-    puts
-
+    Rails.logger.info("[#{Time.current}] Extracting archive for submission #{submission.token} (#{submission.id}): #{command.squeeze(' ')}")
     `#{command}`
 
-    File.delete(additional_files_archive_file)
+    File.delete(additional_files_archive_file) if File.exist?(additional_files_archive_file)
   end
 
   def compile
@@ -113,81 +133,68 @@ class IsolateJob < ApplicationJob
       return :success unless submission.language.compile_cmd
     end
 
-    compile_script = boxdir + "/" + "compile.sh"
+    compile_script = "#{boxdir}/compile.sh"
 
-    acceptable_project_compile_scripts = [compile_script, boxdir + "/" + "compile"]
     if submission.is_project
-      compile_file_exists = false
-      acceptable_project_compile_scripts.each do |f|
-        if File.file?(f)
-          compile_script = f
-          compile_file_exists = true
-          break
-        end
-      end
+      found_script = [compile_script, "#{boxdir}/compile"].find { |f| File.file?(f) }
+      return :success unless found_script
 
-      unless compile_file_exists
-        return :success # If compile script does not exist then this project does not need to be compiled.
-      end
+      compile_script = found_script
     else
-      # gsub can be skipped if compile script is used, but is kept for additional security.
+      # Strip shell metacharacters and substitute safely (avoids % format errors).
       compiler_options = submission.compiler_options.to_s.strip.encode("UTF-8", invalid: :replace).gsub(/[$&;<>|`]/, "")
-      File.open(compile_script, "w") { |f| f.write("#{submission.language.compile_cmd % compiler_options}") }
+      compile_cmd = submission.language.compile_cmd.to_s
+      rendered_cmd = compile_cmd.include?("%s") ? compile_cmd.sub("%s", compiler_options) : compile_cmd
+      File.write(compile_script, rendered_cmd)
     end
 
-    compile_output_file = workdir + "/" + "compile_output.txt"
-    initialize_file(compile_output_file)
+    compile_output_file = "#{workdir}/compile_output.txt"
+    initialize_files([compile_output_file])
 
-    command = "isolate #{cgroups} \
-    -s \
-    -b #{box_id} \
-    -M #{metadata_file} \
-    --stderr-to-stdout \
-    -i /dev/null \
-    -t #{Config::MAX_CPU_TIME_LIMIT} \
-    -x 0 \
-    -w #{Config::MAX_WALL_TIME_LIMIT} \
-    -k #{Config::MAX_STACK_LIMIT} \
-    -p#{Config::MAX_MAX_PROCESSES_AND_OR_THREADS} \
-    #{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? "--no-cg-timing" : "") : "--cg-timing"} \
-    #{submission.enable_per_process_and_thread_memory_limit ? "-m " : "--cg-mem="}#{Config::MAX_MEMORY_LIMIT} \
-    -f #{Config::MAX_MAX_FILE_SIZE} \
-    -E HOME=/tmp \
-    -E PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" \
-    -E LANG -E LANGUAGE -E LC_ALL -E JUDGE0_HOMEPAGE -E JUDGE0_SOURCE_CODE -E JUDGE0_MAINTAINER -E JUDGE0_VERSION \
-    -d /etc:noexec \
-    --run \
-    -- /bin/bash $(basename #{compile_script}) > #{compile_output_file} \
-    "
+    command = "isolate #{cgroups} " \
+              "-s " \
+              "-b #{box_id} " \
+              "-M #{Shellwords.escape(metadata_file)} " \
+              "--stderr-to-stdout " \
+              "-i /dev/null " \
+              "-t #{Config::MAX_CPU_TIME_LIMIT} " \
+              "-x 0 " \
+              "-w #{Config::MAX_WALL_TIME_LIMIT} " \
+              "-k #{Config::MAX_STACK_LIMIT} " \
+              "-p#{Config::MAX_MAX_PROCESSES_AND_OR_THREADS} " \
+              "#{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? '--no-cg-timing' : '') : '--cg-timing'} " \
+              "#{submission.enable_per_process_and_thread_memory_limit ? '-m ' : '--cg-mem='}#{Config::MAX_MEMORY_LIMIT} " \
+              "-f #{Config::MAX_MAX_FILE_SIZE} " \
+              "-E HOME=/tmp " \
+              "-E PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" " \
+              "-E LANG -E LANGUAGE -E LC_ALL -E JUDGE0_HOMEPAGE -E JUDGE0_SOURCE_CODE -E JUDGE0_MAINTAINER -E JUDGE0_VERSION " \
+              "-d /etc:noexec " \
+              "--run " \
+              "-- /bin/bash #{Shellwords.escape(File.basename(compile_script))} > #{Shellwords.escape(compile_output_file)}"
 
-    puts "[#{DateTime.now}] Compiling submission #{submission.token} (#{submission.id}):"
-    puts command.gsub(/\s+/, " ")
-    puts
-
+    Rails.logger.info("[#{Time.current}] Compiling submission #{submission.token} (#{submission.id}): #{command.squeeze(' ')}")
     `#{command}`
     process_status = $?
 
-    compile_output = File.read(compile_output_file)
+    compile_output = File.binread(compile_output_file)
     compile_output = nil if compile_output.empty?
     submission.compile_output = compile_output
 
     metadata = get_metadata
-
     reset_metadata_file
 
     files_to_remove = [compile_output_file]
     files_to_remove << compile_script unless submission.is_project
-    files_to_remove.each do |f|
-      `sudo rm -rf #{f}`
-    end
+    escaped_remove = files_to_remove.map { |f| Shellwords.escape(f) }.join(" ")
+    `sudo rm -rf #{escaped_remove}`
 
-    return :success if process_status.success?
+    return :success if process_status&.success?
 
     if metadata[:status] == "TO"
       submission.compile_output = "Compilation time limit exceeded."
     end
 
-    submission.finished_at = DateTime.now
+    submission.finished_at = Time.current
     submission.time = nil
     submission.wall_time = nil
     submission.memory = nil
@@ -196,176 +203,170 @@ class IsolateJob < ApplicationJob
     submission.exit_code = nil
     submission.exit_signal = nil
     submission.message = nil
-    submission.status = Status.ce
-    submission.save
+    submission.status_id = Status.ce.id
+    persist_execution_result
 
-    return :failure
+    :failure
   end
 
   def run
-    run_script = boxdir + "/" + "run.sh"
-
-    acceptable_project_run_scripts = [run_script, boxdir + "/" + "run"]
-    acceptable_project_run_scripts.each do |f|
-      if File.file?(f)
-        run_script = f
-        break
-      end
-    end
+    run_script = "#{boxdir}/run.sh"
+    found_script = [run_script, "#{boxdir}/run"].find { |f| File.file?(f) }
+    run_script = found_script if found_script
 
     unless submission.is_project
-      # gsub is mandatory!
+      # gsub is mandatory to block shell metacharacters.
       command_line_arguments = submission.command_line_arguments.to_s.strip.encode("UTF-8", invalid: :replace).gsub(/[$&;<>|`]/, "")
-      File.open(run_script, "w") { |f| f.write("#{submission.language.run_cmd} #{command_line_arguments}")}
+      File.write(run_script, "#{submission.language.run_cmd} #{command_line_arguments}")
     end
 
-    command = "isolate #{cgroups} \
-    -s \
-    -b #{box_id} \
-    -M #{metadata_file} \
-    #{submission.redirect_stderr_to_stdout ? "--stderr-to-stdout" : ""} \
-    #{submission.enable_network ? "--share-net" : ""} \
-    -t #{submission.cpu_time_limit} \
-    -x #{submission.cpu_extra_time} \
-    -w #{submission.wall_time_limit} \
-    -k #{submission.stack_limit} \
-    -p#{submission.max_processes_and_or_threads} \
-    #{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? "--no-cg-timing" : "") : "--cg-timing"} \
-    #{submission.enable_per_process_and_thread_memory_limit ? "-m " : "--cg-mem="}#{submission.memory_limit} \
-    -f #{submission.max_file_size} \
-    -E HOME=/tmp \
-    -E PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" \
-    -E LANG -E LANGUAGE -E LC_ALL -E JUDGE0_HOMEPAGE -E JUDGE0_SOURCE_CODE -E JUDGE0_MAINTAINER -E JUDGE0_VERSION \
-    -d /etc:noexec \
-    --run \
-    -- /bin/bash $(basename #{run_script}) \
-    < #{stdin_file} > #{stdout_file} 2> #{stderr_file} \
-    "
+    command = "isolate #{cgroups} " \
+              "-s " \
+              "-b #{box_id} " \
+              "-M #{Shellwords.escape(metadata_file)} " \
+              "#{submission.redirect_stderr_to_stdout ? '--stderr-to-stdout' : ''} " \
+              "#{submission.enable_network ? '--share-net' : ''} " \
+              "-t #{submission.cpu_time_limit} " \
+              "-x #{submission.cpu_extra_time} " \
+              "-w #{submission.wall_time_limit} " \
+              "-k #{submission.stack_limit} " \
+              "-p#{submission.max_processes_and_or_threads} " \
+              "#{submission.enable_per_process_and_thread_time_limit ? (cgroups.present? ? '--no-cg-timing' : '') : '--cg-timing'} " \
+              "#{submission.enable_per_process_and_thread_memory_limit ? '-m ' : '--cg-mem='}#{submission.memory_limit} " \
+              "-f #{submission.max_file_size} " \
+              "-E HOME=/tmp " \
+              "-E PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" " \
+              "-E LANG -E LANGUAGE -E LC_ALL -E JUDGE0_HOMEPAGE -E JUDGE0_SOURCE_CODE -E JUDGE0_MAINTAINER -E JUDGE0_VERSION " \
+              "-d /etc:noexec " \
+              "--run " \
+              "-- /bin/bash #{Shellwords.escape(File.basename(run_script))} " \
+              "< #{Shellwords.escape(stdin_file)} > #{Shellwords.escape(stdout_file)} 2> #{Shellwords.escape(stderr_file)}"
 
-    puts "[#{DateTime.now}] Running submission #{submission.token} (#{submission.id}):"
-    puts command.gsub(/\s+/, " ")
-    puts
-
+    Rails.logger.info("[#{Time.current}] Running submission #{submission.token} (#{submission.id}): #{command.squeeze(' ')}")
     `#{command}`
 
-    `sudo rm #{run_script}` unless submission.is_project
+    `sudo rm -f #{Shellwords.escape(run_script)}` unless submission.is_project
   end
 
   def verify
-    submission.finished_at = DateTime.now
+    submission.finished_at = Time.current
 
     metadata = get_metadata
 
-    program_stdout = File.read(stdout_file)
+    program_stdout = File.binread(stdout_file)
     program_stdout = nil if program_stdout.empty?
 
-    program_stderr = File.read(stderr_file)
+    program_stderr = File.binread(stderr_file)
     program_stderr = nil if program_stderr.empty?
 
     submission.time = metadata[:time]
     submission.wall_time = metadata[:"time-wall"]
-    submission.memory = (cgroups.present? ? metadata[:"cg-mem"] : metadata[:"max-rss"])
+    submission.memory = cgroups.present? ? metadata[:"cg-mem"] : metadata[:"max-rss"]
     submission.stdout = program_stdout
     submission.stderr = program_stderr
-    submission.exit_code = metadata[:exitcode].try(:to_i) || 0
-    submission.exit_signal = metadata[:exitsig].try(:to_i)
+    submission.exit_code = metadata[:exitcode]&.to_i || 0
+    submission.exit_signal = metadata[:exitsig]&.to_i
     submission.message = metadata[:message]
-    submission.status = determine_status(metadata[:status], submission.exit_signal)
+    submission.status_id = determine_status(metadata[:status], submission.exit_signal).id
 
-    # After adding support for compiler_options and command_line_arguments
-    # status "Exec Format Error" will no longer occur because compile and run
-    # is done inside a dynamically created bash script, thus isolate doesn't call
-    # execve directily on submission.language.compile_cmd or submission.langauge.run_cmd.
-    # Consequence of running compile and run through bash script is that when
-    # target binary is not found then submission gets status "Runtime Error (NZEC)".
-    #
-    # I think this is for now O.K. behaviour, but I will leave this if block
-    # here until I am 100% sure that "Exec Format Error" can be deprecated.
-    if submission.status == Status.boxerr &&
+    if submission.status_id == Status.boxerr.id &&
        (
-         submission.message.to_s.match(/^execve\(.+\): Exec format error$/) ||
-         submission.message.to_s.match(/^execve\(.+\): No such file or directory$/) ||
-         submission.message.to_s.match(/^execve\(.+\): Permission denied$/)
+         submission.message.to_s.match?(/^execve\(.+\): Exec format error$/) ||
+         submission.message.to_s.match?(/^execve\(.+\): No such file or directory$/) ||
+         submission.message.to_s.match?(/^execve\(.+\): Permission denied$/)
        )
-       submission.status = Status.exeerr
+      submission.status_id = Status.exeerr.id
     end
+  end
+
+  def persist_execution_result
+    submission.update_columns(
+      status_id: submission.status_id,
+      finished_at: submission.finished_at,
+      time: submission.time,
+      wall_time: submission.wall_time,
+      memory: submission.memory,
+      stdout: submission[:stdout],
+      stderr: submission[:stderr],
+      compile_output: submission[:compile_output],
+      exit_code: submission.exit_code,
+      exit_signal: submission.exit_signal,
+      message: submission.message,
+      updated_at: Time.current
+    )
   end
 
   def cleanup(raise_exception = true)
-    fix_permissions
-    `sudo rm -rf #{boxdir}/* #{tmpdir}/*`
-    [stdin_file, stdout_file, stderr_file, metadata_file].each do |f|
-      `sudo rm -rf #{f}`
-    end
+    return if workdir.blank? || boxdir.blank? || tmpdir.blank?
+
+    escaped_targets = [stdin_file, stdout_file, stderr_file, metadata_file].map { |f| Shellwords.escape(f) }.join(" ")
+    `sudo chown -R $(whoami): #{Shellwords.escape(boxdir)} && sudo rm -rf #{Shellwords.escape(boxdir)}/* #{Shellwords.escape(tmpdir)}/* #{escaped_targets}`
     `isolate #{cgroups} -b #{box_id} --cleanup`
-    raise "Cleanup of sandbox #{box_id} failed." if raise_exception && Dir.exists?(workdir)
+    raise "Cleanup of sandbox #{box_id} failed." if raise_exception && Dir.exist?(workdir)
+  rescue StandardError => e
+    raise if raise_exception
+
+    Rails.logger.warn("Best-effort sandbox cleanup failed for box #{box_id}: #{e.class}: #{e.message}")
   end
 
   def reset_metadata_file
-    `sudo rm -rf #{metadata_file}`
-    initialize_file(metadata_file)
-  end
-
-  def fix_permissions
-    `sudo chown -R $(whoami): #{boxdir}`
+    escaped = Shellwords.escape(metadata_file)
+    `sudo rm -rf #{escaped} && sudo touch #{escaped} && sudo chown $(whoami): #{escaped}`
   end
 
   def call_callback
-    return unless submission.callback_url.present?
+    return unless submission&.callback_url.present?
 
-    serialized_submission = ActiveModelSerializers::SerializableResource.new(
+    serialized_submission = SubmissionBlueprint.render(
       submission,
-      {
-        serializer: SubmissionSerializer,
-        base64_encoded: true,
-        fields: SubmissionSerializer.default_fields
-      }
-    ).to_json
+      fields: SubmissionBlueprint.default_fields,
+      base64_encoded: true
+    )
 
-    Config::CALLBACKS_MAX_TRIES.times do
+    Config::CALLBACKS_MAX_TRIES.times do |attempt|
       begin
-        response = HTTParty.put(
+        HTTParty.put(
           submission.callback_url,
           body: serialized_submission,
-          headers: {
-            "Content-Type" => "application/json"
-          },
+          headers: { "Content-Type" => "application/json" },
           timeout: Config::CALLBACKS_TIMEOUT
         )
         break
-      rescue Exception => e
+      rescue StandardError => e
+        Rails.logger.warn("Callback attempt #{attempt + 1} failed for #{submission.token}: #{e.class}: #{e.message}")
       end
     end
-  rescue Exception => e
+  rescue StandardError => e
+    Rails.logger.warn("Callback failed for #{submission&.token}: #{e.class}: #{e.message}")
   end
 
   def get_metadata
-    metadata = File.read(metadata_file).split("\n").collect do |e|
-      { e.split(":").first.to_sym => e.split(":")[1..-1].join(":") }
-    end.reduce({}, :merge)
-    return metadata
+    File.read(metadata_file).each_line(chomp: true).each_with_object({}) do |line, metadata|
+      key, value = line.split(":", 2)
+      metadata[key.to_sym] = value if key
+    end
   end
 
   def determine_status(status, exit_signal)
-    if status == "TO"
-      return Status.tle
-    elsif status == "SG"
-      return Status.find_runtime_error_by_status_code(exit_signal)
-    elsif status == "RE"
-      return Status.nzec
-    elsif status == "XX"
-      return Status.boxerr
-    elsif submission.expected_output.nil? || strip(submission.expected_output) == strip(submission.stdout)
-      return Status.ac
+    case status
+    when "TO" then Status.tle
+    when "SG" then Status.find_runtime_error_by_status_code(exit_signal)
+    when "RE" then Status.nzec
+    when "XX" then Status.boxerr
     else
-      return Status.wa
+      if submission.expected_output.nil? || strip(submission.expected_output) == strip(submission.stdout)
+        Status.ac
+      else
+        Status.wa
+      end
     end
   end
 
   def strip(text)
     return nil unless text
-    text.split("\n").collect(&:rstrip).join("\n").rstrip
+
+    text.split("\n").map(&:rstrip).join("\n").rstrip
   rescue ArgumentError
-    return text
+    text
   end
 end
