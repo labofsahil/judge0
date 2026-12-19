@@ -19,8 +19,11 @@ group :development do
 end
 
 group :development, :test do
-  gem 'database_cleaner-active_record', '~> 2.2'
   gem 'factory_bot_rails', '~> 6.5'
   gem 'rspec-rails', '~> 8.1'
+end
+
+group :test do
+  gem 'database_cleaner-active_record', '~> 2.2'
   gem 'shoulda-matchers', '~> 8.0'
 end

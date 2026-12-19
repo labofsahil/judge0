@@ -9,21 +9,51 @@ LABEL source_code=$JUDGE0_SOURCE_CODE
 ENV JUDGE0_MAINTAINER "Herman Zvonimir Došilović <hermanz.dosilovic@gmail.com>"
 LABEL maintainer=$JUDGE0_MAINTAINER
 
-ENV PATH "/usr/local/ruby-3.4.13/bin:/opt/.gem/bin:$PATH"
+ENV RUBY_VERSION "3.4.13"
+ENV RUBY_SHA256 "d0d3bf3dd8c224a3c3b7ecd816a0f1b2cbcf4f87b5afcbdbe91d3fef177f351a"
 ENV GEM_HOME "/opt/.gem/"
 
-# Base image ships Ruby 3.4 (>= 3.1) with YJIT support.
-ENV RUBY_YJIT_ENABLE "1"
-
+# Install Ruby 3.4.13 with YJIT into /usr/local/ruby-3.4.13 while preserving
+# /usr/local/ruby-2.7.0 from judge0/compilers:1.4.0 for language id 72.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
       cron \
+      curl \
+      libffi-dev \
+      libgmp-dev \
       libpq-dev \
-      sudo && \
+      libreadline-dev \
+      libssl-dev \
+      libyaml-dev \
+      sudo \
+      zlib1g-dev && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable && \
+    export PATH="/root/.cargo/bin:$PATH" && \
+    curl -fsSL "https://cache.ruby-lang.org/pub/ruby/3.4/ruby-${RUBY_VERSION}.tar.gz" -o /tmp/ruby.tar.gz && \
+    echo "${RUBY_SHA256}  /tmp/ruby.tar.gz" | sha256sum -c - && \
+    mkdir -p /usr/src/ruby && \
+    tar -xzf /tmp/ruby.tar.gz -C /usr/src/ruby --strip-components=1 && \
+    rm /tmp/ruby.tar.gz && \
+    cd /usr/src/ruby && \
+    ./configure \
+      --prefix="/usr/local/ruby-${RUBY_VERSION}" \
+      --disable-install-doc \
+      --enable-shared \
+      --enable-yjit && \
+    make -j"$(nproc)" && \
+    make install && \
+    cd / && \
+    rm -rf /usr/src/ruby /root/.rustup /root/.cargo && \
     rm -rf /var/lib/apt/lists/* && \
     echo "gem: --no-document" > /root/.gemrc && \
-    gem install bundler:2.6.7 && \
     npm install -g --unsafe-perm aglio@2.3.0
+
+ENV PATH "/usr/local/ruby-${RUBY_VERSION}/bin:/opt/.gem/bin:$PATH"
+ENV RUBY_YJIT_ENABLE "1"
+
+RUN gem install bundler:2.6.7
 
 EXPOSE 2358
 

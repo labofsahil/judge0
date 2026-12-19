@@ -1,7 +1,7 @@
 require "shellwords"
 
 class IsolateJob < ApplicationJob
-  QUEUE_NAME = (ENV["JUDGE0_VERSION"] || "default").downcase.freeze
+  QUEUE_NAME = (ENV["JUDGE0_VERSION"].presence || "default").downcase.freeze
 
   retry_on ActiveRecord::ConnectionTimeoutError, wait: 0.1.seconds, attempts: 20
   retry_on RuntimeError, wait: 0.1.seconds, attempts: 100

@@ -4,7 +4,10 @@
 [[ -f /judge0/scripts/load-config ]] && source /judge0/scripts/load-config
 [[ -f ./scripts/load-config ]] && source ./scripts/load-config
 
-QUEUE=${QUEUE,,} # Sidekiq requires lowercase queue names
+# Persist environment for cron jobs (cron/clear_cache, cron/telemetry) in the worker container.
+[[ -d /api ]] && export | sudo tee /api/environment >/dev/null
+
+QUEUE=${QUEUE,,} # Match IsolateJob::QUEUE_NAME, which downcases JUDGE0_VERSION.
 COUNT=${COUNT:-$(( $(nproc) * 2 ))}
 export DB_POOL="${DB_POOL:-$COUNT}"
 

@@ -1,6 +1,6 @@
 class HealthController < ApplicationController
   def workers
-    process_set = Sidekiq::ProcessSet.new
+    process_set = Sidekiq::ProcessSet.new.to_a
     queues = Sidekiq::Queue.all
 
     json = queues.map do |queue|
