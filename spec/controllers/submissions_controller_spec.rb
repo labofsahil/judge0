@@ -147,5 +147,25 @@ RSpec.describe SubmissionsController, type: :controller do
       expect(json.size).to eq(2)
       expect(json).to all(include("token"))
     end
+
+    it "still enqueues earlier saved submissions when a later item raises" do
+      lang = create(:language)
+      enqueued = []
+      allow(ActiveJob).to receive(:perform_all_later) { |jobs| enqueued.concat(jobs) }
+
+      first_params = ActionController::Parameters.new(source_code: Base64.encode64("puts 1"), language_id: lang.id)
+      bad_params = ActionController::Parameters.new(source_code: "ok", language_id: lang.id)
+      allow(bad_params).to receive(:permit).and_raise(StandardError, "malformed item")
+      allow(controller).to receive(:params).and_return(
+        ActionController::Parameters.new(submissions: [first_params, bad_params])
+      )
+
+      expect {
+        post :batch_create
+      }.to raise_error(StandardError, "malformed item")
+
+      expect(Submission.count).to eq(1)
+      expect(enqueued.size).to eq(1)
+    end
   end
 end

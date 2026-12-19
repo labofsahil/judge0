@@ -10,7 +10,7 @@ Judge0 is an API-only online code execution system running on **Ruby 3.4.13** (`
 - **Execution pipeline:**
   1. `SubmissionsController#create` / `#batch_create` validates limits/language, checks `Sidekiq::Queue.new(IsolateJob.queue_name).size`, writes the submission already in the queued state (`mark_queued_attributes!`), and enqueues `IsolateJob` (`ActiveJob.perform_all_later` for batches).
   2. For `?wait=true`, `IsolateRunner.perform_now(submission, enqueue: false)` polls `status_id` with adaptive backoff (`0.05s` → `1.0s` cap, `600s` max) inside `Submission.uncached`.
-  3. `IsolateJob#perform` runs `initialize_workdir` → `compile` → `run` → `verify` → `cleanup` in `isolate`, persists results with `update_columns`, averages `time`/`memory` across `number_of_runs`, and PUTs Base64 default fields to `callback_url` in `ensure`.
+  3. `IsolateJob#perform` runs `initialize_workdir` → `compile` → `run` → `verify` → `cleanup` in `isolate`, persists results with `update_columns`, averages `time`/`memory` across completed runs (returns early on compile failure and breaks after the first non-accepted result), and PUTs Base64 default fields to `callback_url` in `ensure`.
 
 ## Key Files
 

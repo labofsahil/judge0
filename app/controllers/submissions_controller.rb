@@ -157,19 +157,26 @@ class SubmissionsController < ApplicationController
     jobs_to_enqueue = []
     has_valid_submission = false
 
-    raw_submissions.each do |p|
-      submission = Submission.new(submission_params(p))
-      submission.mark_queued_attributes!
-      if save_with_token_retry(submission)
-        jobs_to_enqueue << IsolateJob.new(submission.id)
-        response << { token: submission.token }
-        has_valid_submission = true
-      else
-        response << submission.errors
-      end
-    end
+    begin
+      raw_submissions.each do |p|
+        unless p.respond_to?(:permit)
+          response << { error: "invalid submission item" }
+          next
+        end
 
-    ActiveJob.perform_all_later(jobs_to_enqueue) unless jobs_to_enqueue.empty?
+        submission = Submission.new(submission_params(p))
+        submission.mark_queued_attributes!
+        if save_with_token_retry(submission)
+          jobs_to_enqueue << IsolateJob.new(submission.id)
+          response << { token: submission.token }
+          has_valid_submission = true
+        else
+          response << submission.errors
+        end
+      end
+    ensure
+      ActiveJob.perform_all_later(jobs_to_enqueue) unless jobs_to_enqueue.empty?
+    end
 
     render body: Oj.dump(response),
            status: has_valid_submission ? :created : :unprocessable_entity,

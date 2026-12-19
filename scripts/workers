@@ -11,9 +11,51 @@ fi
 
 QUEUE=${QUEUE,,} # Match IsolateJob::QUEUE_NAME, which downcases JUDGE0_VERSION.
 COUNT=${COUNT:-$(( $(nproc) * 2 ))}
-export DB_POOL="${DB_POOL:-$COUNT}"
 
-exec bundle exec sidekiq \
-    --concurrency "$COUNT" \
-    --queue "$QUEUE" \
-    --queue default
+# Treat blank/whitespace DB_POOL as unset and ensure it is at least COUNT so Sidekiq threads don't starve.
+trimmed_db_pool="${DB_POOL//[[:space:]]/}"
+if [[ -z "$trimmed_db_pool" ]]; then
+    export DB_POOL="$COUNT"
+elif [[ "$trimmed_db_pool" =~ ^[0-9]+$ ]] && (( trimmed_db_pool < COUNT )); then
+    echo "Warning: DB_POOL ($trimmed_db_pool) is less than COUNT ($COUNT); clamping DB_POOL to $COUNT." >&2
+    export DB_POOL="$COUNT"
+else
+    export DB_POOL="$trimmed_db_pool"
+fi
+
+run_workers=1
+sidekiq_pid=0
+
+stop_gracefully() {
+    run_workers=0
+    if (( sidekiq_pid > 0 )) && kill -0 "$sidekiq_pid" 2>/dev/null; then
+        kill -SIGTERM "$sidekiq_pid" 2>/dev/null || true
+    fi
+}
+
+trap stop_gracefully SIGTERM SIGINT
+
+while (( run_workers == 1 )); do
+    bundle exec sidekiq \
+        --concurrency "$COUNT" \
+        --queue "$QUEUE" \
+        --queue default &
+    sidekiq_pid=$!
+    wait "$sidekiq_pid"
+    exit_code=$?
+
+    if (( run_workers == 0 )); then
+        wait "$sidekiq_pid" 2>/dev/null || true
+        exit_code=$?
+        sidekiq_pid=0
+        exit "$exit_code"
+    fi
+
+    sidekiq_pid=0
+    if (( exit_code == 0 )); then
+        exit 0
+    fi
+
+    echo "Sidekiq exited with status $exit_code; restarting in 2s..." >&2
+    sleep 2s
+done

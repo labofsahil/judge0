@@ -12,6 +12,7 @@ LABEL maintainer=$JUDGE0_MAINTAINER
 ENV RUBY_VERSION "3.4.13"
 ENV RUBY_SHA256 "d0d3bf3dd8c224a3c3b7ecd816a0f1b2cbcf4f87b5afcbdbe91d3fef177f351a"
 ENV RUSTUP_VERSION "1.29.4"
+ENV RUST_TOOLCHAIN "1.100.1"
 ENV RUSTUP_SHA256_X86_64 "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
 ENV RUSTUP_SHA256_AARCH64 "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
 ENV GEM_HOME "/opt/.gem/"
@@ -40,7 +41,7 @@ RUN apt-get update && \
     curl --proto '=https' --tlsv1.2 -fsSL "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${RUSTUP_ARCH}/rustup-init" -o /tmp/rustup-init && \
     echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - && \
     chmod +x /tmp/rustup-init && \
-    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable && \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" && \
     rm -f /tmp/rustup-init && \
     export PATH="/root/.cargo/bin:$PATH" && \
     curl -fsSL "https://cache.ruby-lang.org/pub/ruby/3.4/ruby-${RUBY_VERSION}.tar.gz" -o /tmp/ruby.tar.gz && \

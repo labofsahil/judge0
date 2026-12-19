@@ -2,9 +2,31 @@
 
 Benchmarked in production mode inside a **ComputeSDK** sandbox (`managed/promigence`, `medium`: 2 vCPU, 4 GB RAM, Debian 12 bookworm, Ruby `3.4.13` with `+YJIT +PRISM`, PostgreSQL `16.16`, Redis `7.0.15`, `wrk 4.1.0`).
 
-Load profile: `2s` warmup, then `wrk -t4 -c64 -d15s --latency` against `http://127.0.0.1:2358` with `RAILS_ENV=production`, `RUBY_YJIT_ENABLE=1`, `RAILS_MAX_THREADS=8`, `AUTHZ_TOKEN=bench-authz`, `MAX_QUEUE_SIZE=100000`, 47 seeded languages, and 50 seeded completed submissions (`id=1..50`). Every single benchmark reported **0 non-2xx responses**.
+Load profile: `2s` warmup, then `wrk -t4 -c64 -d15s --latency` against `http://127.0.0.1:2358` with `RAILS_ENV=production`, `RUBY_YJIT_ENABLE=1`, `RAILS_MAX_THREADS=8`, `AUTHZ_TOKEN=bench-authz`, `AUTHZ_HEADER=X-Auth-User`, `MAX_QUEUE_SIZE=100000`, 47 seeded languages, and 50 seeded completed submissions (`id=1..50`). Every single benchmark reported **0 non-2xx responses**.
+
+Exact benchmark commands:
+
+```bash
+# Public GET endpoints
+wrk -t4 -c64 -d15s --latency http://127.0.0.1:2358/languages
+
+# Authorized GET /submissions
+wrk -t4 -c64 -d15s --latency -H "X-Auth-User: bench-authz" http://127.0.0.1:2358/submissions
+
+# POST /submissions (Sidekiq stopped so we measure pure HTTP + Postgres + Redis-enqueue;
+# verified 0 non-2xx responses and LLEN queue:default == inserted rows with id > 50)
+wrk -t4 -c64 -d15s --latency -s bench/post-submission.lua http://127.0.0.1:2358/submissions
+```
+
+`bench/post-submission.lua` sends `POST` with `Content-Type: application/json` and body:
+
+```json
+{"source_code":"cHV0cyAx","language_id":72,"stdin":"","expected_output":"MQ==","base64_encoded":true}
+```
 
 > **Note on prior `bench/` numbers:** The previous `bench/after-post-submissions.txt` targeted port `3000` (development mode) and returned `50/50` non-2xx responses (~242 KB error pages). Those invalid results have been replaced with clean production-mode measurements below.
+
+> **Caveat on `bench/baseline-get-submissions.txt` `wrk` stats:** The baseline file is a single raw `wrk` capture (`6439 / 15.02s = 428.70 req/s`, matching `Requests/sec: 428.75`). Under severe single-worker contention (`50% = 29.06ms`, `75% = 727.94ms`, `90% = 1.15s`), `wrk 4.1.0`'s `Thread Stats` (`Avg Req/Sec 237.47` × 4 ≈ `950` and `Avg Latency 371.74ms` vs Little's Law `64 / 428.75 = 149ms`) diverge because bimodal stall intervals skew per-tick non-zero `Req/Sec` sampling and mean latency. (The smoother post-change run reconciles cleanly: `64 / 71.55ms = 894` and `4 × 224.07 = 896` vs `892.08 req/s`.) The sandbox has been destroyed, so this baseline was not re-run.
 
 ## 1-Worker Apples-to-Apples (`RAILS_SERVER_PROCESSES=1`)
 
@@ -23,17 +45,19 @@ Load profile: `2s` warmup, then `wrk -t4 -c64 -d15s --latency` against `http://1
 
 ## 2-Worker Scaling (`RAILS_SERVER_PROCESSES=2`, matching `nproc=2` & Judge0 default)
 
-| Endpoint | 2-Worker req/s | vs 1w Baseline | 2-Worker p99 | Avg Latency |
-|---|---:|---:|---:|---:|
-| `GET /languages` | **8,785.03** | **5.50×** | **11.40ms** | 7.29ms |
-| `GET /statuses` | **8,788.60** | **5.48×** | **10.57ms** | 7.28ms |
-| `GET /statistics` | **7,958.67** | **5.42×** | **12.58ms** | 8.06ms |
-| `GET /submissions/:token` | **4,964.55** | **3.94×** | **18.52ms** | 12.88ms |
-| `GET /submissions/batch` (10) | **3,067.03** | **4.31×** | **26.70ms** | 20.86ms |
-| `GET /submissions` (authz) | **1,980.35** | **4.62×** | **74.05ms** | 32.47ms |
-| `POST /submissions` | **1,615.92** | **4.05×** | **55.40ms** | 39.57ms |
+These runs reflect the **combined** effect of the code changes and doubling Puma workers from `1` to `2` (no 2-worker run of the baseline code was captured, and raw 2-worker `wrk` logs were not committed separately).
 
-*(In both 1-worker and 2-worker `POST /submissions` tests, Sidekiq `LLEN queue:default` matched inserted Postgres rows 1:1 — `17,495` and `26,957` respectively — confirming real DB persistence and Sidekiq enqueueing.)*
+| Endpoint | 2-Worker req/s | vs 1w After | vs 1w Baseline (combined) | 2-Worker p99 | Avg Latency |
+|---|---:|---:|---:|---:|---:|
+| `GET /languages` | **8,785.03** | **2.90×** | **5.50×** | **11.40ms** | 7.29ms |
+| `GET /statuses` | **8,788.60** | **2.91×** | **5.48×** | **10.57ms** | 7.28ms |
+| `GET /statistics` | **7,958.67** | **2.64×** | **5.42×** | **12.58ms** | 8.06ms |
+| `GET /submissions/:token` | **4,964.55** | **2.47×** | **3.94×** | **18.52ms** | 12.88ms |
+| `GET /submissions/batch` (10) | **3,067.03** | **2.17×** | **4.31×** | **26.70ms** | 20.86ms |
+| `GET /submissions` (authz) | **1,980.35** | **2.22×** | **4.62×** | **74.05ms** | 32.47ms |
+| `POST /submissions` | **1,615.92** | **1.57×** | **4.05×** | **55.40ms** | 39.57ms |
+
+*(Why cached GETs show >2× over 1w after: with 1 Puma process serving 64 keep-alive connections, single-process GVL/scheduler queuing capped throughput near ~3,030 req/s / ~21ms avg latency; adding a second process on the second vCPU relieved that queue and cut avg latency to ~7.3ms. In both 1-worker and 2-worker `POST /submissions` tests, Sidekiq `LLEN queue:default` matched inserted Postgres rows 1:1 — `17,495` and `26,957` respectively — confirming real DB persistence and Sidekiq enqueueing.)*
 
 ## `POST /submissions?wait=true` Latency (Sidekiq Running, `isolate` Unprivileged in Sandbox)
 
@@ -74,4 +98,4 @@ Load profile: `2s` warmup, then `wrk -t4 -c64 -d15s --latency` against `http://1
 - `bundle exec rspec` (Ruby `3.4.13`, Rails `8.1.4.1`, no `RUBYOPT`): **`35 examples, 0 failures`** (`0.21s`).
 - `db:migrate:status`: all 28 migrations `up`.
 - Live smoke tests: `/languages`, `/languages/72`, `/statuses`, `/submissions`, `/submissions/:token`, `/submissions/batch`, `/statistics`, `/workers` (`available: 4, idle: 4, working: 0`), `/submissions?per_page=0` (`400`), `POST /submissions?wait=true` (`201` in `0.06s–0.19s`).
-- Caveat: the ComputeSDK sandbox lacks `/etc/subuid` mapping for `isolate`, so `isolate --init` cleanly fails and records `Status.boxerr` (`13`). Real `isolate` execution paths (`Dir.exist?`, `compile`, `run`, `verify`, `cleanup`, `update_columns`, callback) were verified via mocked unit tests in `spec/jobs/isolate_job_spec.rb`.
+- Caveat: the ComputeSDK sandbox lacks `/etc/subuid` mapping for `isolate`, so `isolate --init` cleanly fails and records `Status.boxerr` (`13`). `IsolateJob` control flow (`Dir.exist?`, `compile`, `run`, `verify`, `cleanup`, `update_columns`, callback) is covered by mocked unit specs in `spec/jobs/isolate_job_spec.rb`; real `isolate` execution was not exercised in this environment.

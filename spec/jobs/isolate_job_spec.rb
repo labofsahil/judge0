@@ -65,4 +65,18 @@ RSpec.describe IsolateJob, type: :job do
     expect(submission.status_id).to eq(Status.boxerr.id)
     expect(submission.message).to eq("sandbox boom")
   end
+
+  it "re-raises ActiveRecord::ConnectionTimeoutError for retry without marking boxerr or calling callback" do
+    job = described_class.new
+    allow(job).to receive(:initialize_workdir).and_raise(ActiveRecord::ConnectionTimeoutError, "pool timeout")
+    allow(job).to receive(:cleanup)
+    allow(job).to receive(:call_callback)
+
+    expect { job.perform(submission.id) }.to raise_error(ActiveRecord::ConnectionTimeoutError)
+
+    submission.reload
+    expect(submission.status_id).to eq(Status.process.id)
+    expect(job).to have_received(:cleanup).with(false)
+    expect(job).not_to have_received(:call_callback)
+  end
 end

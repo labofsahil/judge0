@@ -20,6 +20,7 @@ class IsolateJob < ApplicationJob
               :stderr_file, :metadata_file, :additional_files_archive_file
 
   def perform(submission_id)
+    retrying = false
     @submission = Submission.find(submission_id)
     started_at = Time.current
     execution_host = ENV["HOSTNAME"]
@@ -55,6 +56,10 @@ class IsolateJob < ApplicationJob
     submission.time = time.sum / time.size
     submission.memory = memory.sum / memory.size
     persist_execution_result
+  rescue ActiveRecord::ConnectionTimeoutError
+    retrying = true
+    cleanup(false)
+    raise
   rescue StandardError => e
     raise unless submission
 
@@ -70,7 +75,7 @@ class IsolateJob < ApplicationJob
     submission.finished_at = finished_at
     cleanup(false)
   ensure
-    call_callback
+    call_callback unless retrying
   end
 
   private
