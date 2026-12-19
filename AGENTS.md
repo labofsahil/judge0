@@ -4,7 +4,7 @@ Judge0 is an API-only online code execution system running on **Ruby 3.4.13** (`
 
 ## Architecture & Request Flow
 
-- **API server (`./scripts/server`):** Puma binds explicitly to `tcp://0.0.0.0:<port>?backlog=2048&low_latency=true` (avoids Puma 8's IPv6-only `::` default). Cluster mode (`workers`, `preload_app!`, `before_fork` DB disconnect) enables only when `RAILS_SERVER_PROCESSES > 1`.
+- **API server (`./scripts/server`):** Runs `bundle exec puma -C config/puma.rb` (avoids `rails s` triggering Puma's `clear_binds!` when `-b`/`PORT` is set), so Puma keeps its explicit `tcp://0.0.0.0:<port>?backlog=2048&low_latency=true` bind (avoids Puma 8's IPv6-only `::` default). Cluster mode (`workers`, `preload_app!`, `before_fork` DB disconnect) enables only when `RAILS_SERVER_PROCESSES > 1`.
 - **Background worker (`./scripts/workers`):** Sidekiq consumes `--queue ${QUEUE,,}` (lowercased `JUDGE0_VERSION`) and `--queue default`. Exports `DB_POOL="${DB_POOL:-$COUNT}"` so worker DB connections match concurrency.
 - **Redis DB split:** DB `0` is Sidekiq (`config/initializers/sidekiq.rb`), DB `1` is `Rails.cache` (`config/environments/production.rb`).
 - **Execution pipeline:**
