@@ -4,8 +4,10 @@
 [[ -f /judge0/scripts/load-config ]] && source /judge0/scripts/load-config
 [[ -f ./scripts/load-config ]] && source ./scripts/load-config
 
-# Persist environment for cron jobs (cron/clear_cache, cron/telemetry) in the worker container.
-[[ -d /api ]] && export | sudo tee /api/environment >/dev/null
+# Persist environment for root-run cron jobs (cron/clear_cache, cron/telemetry) as 0600.
+if [[ -d /api ]]; then
+    export | sudo sh -c 'umask 077 && tmp=$(mktemp /api/environment.XXXXXX) && { cat > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" /api/environment; } || { rm -f "$tmp"; exit 1; }'
+fi
 
 QUEUE=${QUEUE,,} # Match IsolateJob::QUEUE_NAME, which downcases JUDGE0_VERSION.
 COUNT=${COUNT:-$(( $(nproc) * 2 ))}
