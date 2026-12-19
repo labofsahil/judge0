@@ -79,4 +79,19 @@ RSpec.describe IsolateJob, type: :job do
     expect(job).to have_received(:cleanup).with(false)
     expect(job).not_to have_received(:call_callback)
   end
+
+  it "marks Status.boxerr and invokes callback when retry_on exhausts attempts" do
+    job = described_class.new(submission.id)
+    allow(HTTParty).to receive(:put).and_return(double(code: 200))
+
+    job.send(:handle_terminal_failure, submission.id, ActiveRecord::ConnectionTimeoutError.new("pool timeout"))
+
+    submission.reload
+    expect(submission.status_id).to eq(Status.boxerr.id)
+    expect(submission.message).to eq("pool timeout")
+    expect(HTTParty).to have_received(:put).with(
+      "https://example.test/callback",
+      hash_including(headers: { "Content-Type" => "application/json" }, body: a_string_including(submission.token))
+    )
+  end
 end

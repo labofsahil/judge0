@@ -45,8 +45,10 @@ while (( run_workers == 1 )); do
     exit_code=$?
 
     if (( run_workers == 0 )); then
-        wait "$sidekiq_pid" 2>/dev/null || true
-        exit_code=$?
+        while kill -0 "$sidekiq_pid" 2>/dev/null; do
+            wait "$sidekiq_pid"
+            exit_code=$?
+        done
         sidekiq_pid=0
         exit "$exit_code"
     fi

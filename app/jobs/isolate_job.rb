@@ -3,7 +3,9 @@ require "shellwords"
 class IsolateJob < ApplicationJob
   QUEUE_NAME = (ENV["JUDGE0_VERSION"].presence || "default").downcase.freeze
 
-  retry_on ActiveRecord::ConnectionTimeoutError, wait: 0.1.seconds, attempts: 20
+  retry_on ActiveRecord::ConnectionTimeoutError, wait: 0.1.seconds, attempts: 20 do |job, error|
+    job.send(:handle_terminal_failure, job.arguments.first, error)
+  end
   retry_on RuntimeError, wait: 0.1.seconds, attempts: 100
 
   queue_as QUEUE_NAME
@@ -63,22 +65,36 @@ class IsolateJob < ApplicationJob
   rescue StandardError => e
     raise unless submission
 
-    finished_at = Time.current
-    submission.update_columns(
-      message: e.message,
-      status_id: Status.boxerr.id,
-      finished_at: finished_at,
-      updated_at: finished_at
-    )
-    submission.message = e.message
-    submission.status_id = Status.boxerr.id
-    submission.finished_at = finished_at
+    mark_boxerr(e)
     cleanup(false)
   ensure
     call_callback unless retrying
   end
 
   private
+
+  def mark_boxerr(error)
+    finished_at = Time.current
+    submission.update_columns(
+      message: error.message,
+      status_id: Status.boxerr.id,
+      finished_at: finished_at,
+      updated_at: finished_at
+    )
+    submission.message = error.message
+    submission.status_id = Status.boxerr.id
+    submission.finished_at = finished_at
+  end
+
+  def handle_terminal_failure(submission_id, error)
+    @submission ||= Submission.find_by(id: submission_id)
+    return unless submission
+
+    mark_boxerr(error)
+    call_callback
+  rescue StandardError => e
+    Rails.logger.error("Failed to persist terminal failure for submission #{submission_id}: #{e.class}: #{e.message}")
+  end
 
   def initialize_workdir
     @box_id = submission.id % 2_147_483_647

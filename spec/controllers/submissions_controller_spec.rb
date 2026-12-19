@@ -167,5 +167,24 @@ RSpec.describe SubmissionsController, type: :controller do
       expect(Submission.count).to eq(1)
       expect(enqueued.size).to eq(1)
     end
+
+    it "returns an error entry for non-hash scalar items while creating valid items" do
+      lang = create(:language)
+      payload = {
+        submissions: [
+          "x",
+          { source_code: Base64.encode64("puts 1"), language_id: lang.id }
+        ]
+      }
+      expect {
+        post :batch_create, params: payload, as: :json
+      }.to change(Submission, :count).by(1)
+
+      json = JSON.parse(response.body)
+      expect(response).to have_http_status(:created)
+      expect(json.size).to eq(2)
+      expect(json[0]).to eq("error" => "invalid submission item")
+      expect(json[1]).to include("token")
+    end
   end
 end
