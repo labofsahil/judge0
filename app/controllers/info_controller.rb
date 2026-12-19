@@ -1,7 +1,4 @@
 class InfoController < ApplicationController
-  @@license ||= File.read("LICENSE")
-  @@isolate ||= `isolate --version`
-
   def system_info
     render json: SystemInfo.sys_info
   end
@@ -24,66 +21,65 @@ class InfoController < ApplicationController
   end
 
   def license
-    render plain: @@license
+    @license ||= self.class.license_text
+    render plain: @license
   end
 
   def isolate
-    render plain: @@isolate
+    @isolate ||= self.class.isolate_version
+    render plain: @isolate
   end
 
   def statistics
-    Rails.cache.delete("statistics") if params[:invalidate_cache] == "true"
-    @@cache_duration ||= 10.minutes
-    render json: Rails.cache.fetch("statistics", expires_in: @@cache_duration) {
-      @@language_name ||= Hash[Language.unscoped.pluck(:id, :name)]
+    JsonCache.delete("statistics") if params[:invalidate_cache] == "true"
+    cache_duration = 10.minutes
 
-      count_by_language = []
-      Submission.unscoped.group(:language_id).count.each do |language_id, count|
-        count_by_language << {
+    json = JsonCache.fetch("statistics", expires_in: cache_duration, l1_ttl: 5) do
+      language_names = Language.unscoped.pluck(:id, :name).to_h
+
+      count_by_language = Submission.unscoped.group(:language_id).count.map do |language_id, count|
+        {
           language: {
             id: language_id,
-            name: @@language_name[language_id]
+            name: language_names[language_id]
           },
           count: count
         }
-      end
-      count_by_language = count_by_language.sort_by { |x| x[:count] }.reverse
+      end.sort_by! { |x| -x[:count] }
 
-      count_by_status = []
-      Submission.unscoped.group(:status_id).count.each do |status_id, count|
-        count_by_status << {
+      status_counts = Submission.unscoped.group(:status_id).count
+      count_by_status = status_counts.map do |status_id, count|
+        {
           status: {
             id: status_id,
-            name: Status.find_by(id: status_id).name # Not a SQL query!
+            name: Status.find_by(id: status_id)&.name || "Unknown"
           },
           count: count
         }
-      end
-      count_by_status = count_by_status.sort_by{ |x| x[:count] }.reverse
+      end.sort_by! { |x| -x[:count] }
 
-      now = DateTime.now
-      today = DateTime.now.beginning_of_day.to_date
-      last_30_days = Submission.unscoped.group("created_at::DATE").where("created_at::DATE >= ?", today - 30).count
-      last_30_days[today] ||= 0
+      total_submissions = status_counts.values.sum
+
+      now = Time.current
+      today = now.to_date
+      range_start = (today - 30).beginning_of_day
+      last_30_days = Submission.unscoped.where("created_at >= ?", range_start).group("created_at::DATE").count
       last_30_days_result = {}
-      (today-30...today).each do |day|
-        last_30_days_result[day.to_date] = last_30_days[day] || 0
+      (today - 1).downto(today - 30) do |day|
+        last_30_days_result[day] = last_30_days[day] || 0
       end
-      last_30_days_result = last_30_days_result.sort.reverse.to_h
 
-      database_size = ActiveRecord::Base.connection.execute(
-        "SELECT
-          pg_size_pretty(pg_database_size('#{ENV['POSTGRES_DB']}')) AS size_pretty,
-          pg_database_size('#{ENV['POSTGRES_DB']}') AS size_in_bytes
-        "
-      ).to_a[0]
+      database_size = ActiveRecord::Base.connection.select_one(
+        "SELECT pg_size_pretty(pg_database_size(current_database())) AS size_pretty, " \
+        "pg_database_size(current_database()) AS size_in_bytes"
+      )
 
-      {
+      Oj.dump({
         created_at: now,
-        cached_until: now + @@cache_duration,
+        cached_until: now + cache_duration,
         submissions: {
-          total: Submission.count,
-          today: last_30_days[today],
+          total: total_submissions,
+          today: last_30_days[today] || 0,
           last_30_days: last_30_days_result
         },
         languages: count_by_language,
@@ -92,7 +88,19 @@ class InfoController < ApplicationController
           size_pretty: database_size["size_pretty"],
           size_in_bytes: database_size["size_in_bytes"]
         }
-      }
-    }
+      })
+    end
+
+    render body: json, content_type: "application/json"
+  end
+
+  def self.license_text
+    @license_text ||= File.read(Rails.root.join("LICENSE")).freeze
+  end
+
+  def self.isolate_version
+    @isolate_version ||= `isolate --version 2>/dev/null`.freeze
+  rescue Errno::ENOENT
+    @isolate_version ||= "".freeze
   end
 end

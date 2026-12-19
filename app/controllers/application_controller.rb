@@ -3,11 +3,11 @@ class ApplicationController < SessionsController
 
   def pagination_dict(collection)
     {
-      current_page: collection.current_page,
-      next_page: collection.next_page,
-      prev_page: collection.previous_page,
-      total_pages: collection.total_pages,
-      total_count: collection.total_entries
+      current_page: collection.current_page.to_i,
+      next_page: collection.next_page&.to_i,
+      prev_page: collection.previous_page&.to_i,
+      total_pages: collection.total_pages.to_i,
+      total_count: collection.total_entries.to_i
     }
   end
 end

@@ -1,40 +1,63 @@
 #!/bin/bash
-# Script for running Judge0 workers.
-#
-# Usage: ./scripts/workers
-#
-source ./scripts/load-config
-export | sudo tee /api/environment
+# Start Sidekiq workers for background submission processing.
+[[ -f /api/scripts/load-config ]] && source /api/scripts/load-config
+[[ -f /judge0/scripts/load-config ]] && source /judge0/scripts/load-config
+[[ -f ./scripts/load-config ]] && source ./scripts/load-config
 
-run_resque=1
-resque_pid=0
-scheduler_pid=0
+# Persist environment for root-run cron jobs (cron/clear_cache, cron/telemetry) as 0600.
+if [[ -d /api ]]; then
+    export | sudo sh -c 'umask 077 && tmp=$(mktemp /api/environment.XXXXXX) && { cat > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" /api/environment; } || { rm -f "$tmp"; exit 1; }'
+fi
 
-date_now() {
-    echo -n $(date +"%Y-%m-%d-%H-%M-%S")
+QUEUE=${QUEUE,,} # Match IsolateJob::QUEUE_NAME, which downcases JUDGE0_VERSION.
+COUNT=${COUNT:-$(( $(nproc) * 2 ))}
+
+# Treat blank/whitespace DB_POOL as unset and ensure it is at least COUNT so Sidekiq threads don't starve.
+trimmed_db_pool="${DB_POOL//[[:space:]]/}"
+if [[ -z "$trimmed_db_pool" ]]; then
+    export DB_POOL="$COUNT"
+elif [[ "$trimmed_db_pool" =~ ^[0-9]+$ ]] && (( trimmed_db_pool < COUNT )); then
+    echo "Warning: DB_POOL ($trimmed_db_pool) is less than COUNT ($COUNT); clamping DB_POOL to $COUNT." >&2
+    export DB_POOL="$COUNT"
+else
+    export DB_POOL="$trimmed_db_pool"
+fi
+
+run_workers=1
+sidekiq_pid=0
+
+stop_gracefully() {
+    run_workers=0
+    if (( sidekiq_pid > 0 )) && kill -0 "$sidekiq_pid" 2>/dev/null; then
+        kill -SIGTERM "$sidekiq_pid" 2>/dev/null || true
+    fi
 }
 
-exit_gracefully() {
-    echo "[$(date_now)] Killing workers."
-    run_resque=0
-    kill -SIGQUIT $(pgrep -P $resque_pid)
-    kill -SIGTERM $resque_pid
-}
+trap stop_gracefully SIGTERM SIGINT
 
-trap exit_gracefully SIGTERM SIGINT
+while (( run_workers == 1 )); do
+    bundle exec sidekiq \
+        --concurrency "$COUNT" \
+        --queue "$QUEUE" \
+        --queue default &
+    sidekiq_pid=$!
+    wait "$sidekiq_pid"
+    exit_code=$?
 
-mkdir -p tmp/pids &> /dev/null
-while [[ $run_resque -eq 1 ]]; do
-    echo "[$(date_now)] Starting scheduler."
-    if ! ps -p $scheduler_pid &> /dev/null; then
-        rake resque:scheduler &
-        scheduler_pid=$!
+    if (( run_workers == 0 )); then
+        while kill -0 "$sidekiq_pid" 2>/dev/null; do
+            wait "$sidekiq_pid"
+            exit_code=$?
+        done
+        sidekiq_pid=0
+        exit "$exit_code"
     fi
 
-    rm -rf tmp/pids/resque.pid &> /dev/null
-    echo "[$(date_now)] Starting workers."
-    rails resque:workers &
-    resque_pid=$!
-    while ps -p $resque_pid > /dev/null; do sleep 1s; done
-    echo "[$(date_now)] Workers are stopped."
+    sidekiq_pid=0
+    if (( exit_code == 0 )); then
+        exit 0
+    fi
+
+    echo "Sidekiq exited with status $exit_code; restarting in 2s..." >&2
+    sleep 2s
 done
