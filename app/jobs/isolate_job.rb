@@ -94,6 +94,7 @@ class IsolateJob < ApplicationJob
     call_callback
   rescue StandardError => e
     Rails.logger.error("Failed to persist terminal failure for submission #{submission_id}: #{e.class}: #{e.message}")
+    raise
   end
 
   def initialize_workdir
